@@ -142,33 +142,49 @@ function DashboardView() {
 // ---------------- DETAIL VIEW ----------------
 function DetailView({ orderId }) {
   const [data, setData] = useState(null)
+  const [selectedLogs, setSelectedLogs] = useState([]) // To show logs for clicked station
 
   const load = async () => {
-    const pRes = await fetch(`${API}/phase2/path/${orderId}`)
-    const oRes = await fetch(`${API}/order/${orderId}`)
-    if(pRes.ok && oRes.ok) {
-      setData({ path: await pRes.json(), order: await oRes.json() })
-    }
+    try {
+      // Now phase2_path returns EVERYTHING we need (logs included)
+      const res = await fetch(`${API}/phase2/path/${orderId}`)
+      if(res.ok) {
+        const json = await res.json()
+        setData(json)
+        // Default: show all logs
+        const allLogs = json.timeline.flatMap(t => t.logs.map(l => ({...l, station: t.stationid})))
+        setSelectedLogs(allLogs)
+      }
+    } catch(e) { console.error(e) }
   }
 
   useEffect(() => { load() }, [orderId])
 
-  // --- ACTIONS ---
   const toggleStation = async (stationId) => {
-    // Optimistic Update (makes UI feel faster)
-    if(confirm(`OVERRIDE: Toggle Station ${stationId} status?`)) {
+    if(confirm(`OVERRIDE: Toggle Station ${stationId}?`)) {
         await fetch(`${API}/order/${orderId}/station/${stationId}/toggle_reached`, { method: "POST" })
-        load() // Refresh data
+        load()
+    }
+  }
+
+  const handleNodeClick = (node) => {
+    // 1. Toggle override logic
+    // toggleStation(node.stationid) <--- Optional: enable this if you want click-to-toggle
+    
+    // 2. Filter logs for this station
+    if (node.logs && node.logs.length > 0) {
+        setSelectedLogs(node.logs.map(l => ({...l, station: node.stationid})))
+    } else {
+        // If no logs, maybe show empty or reset? Let's show empty warning
+        setSelectedLogs([]) 
     }
   }
 
   if (!data) return <div className="mono" style={{padding:50}}>ESTABLISHING UPLINK...</div>
 
-  const { path, order } = data
-  const trayCode = order.order.traycode
-
   return (
     <div style={{height: '100%', display: 'flex', flexDirection: 'column'}}>
+      {/* HEADER */}
       <div style={{paddingBottom: 20, borderBottom: '1px solid #333', marginBottom: 20}}>
         <button className="cyber-btn" onClick={() => window.location.href='/'}>
           &lt; RETURN TO GRID
@@ -178,54 +194,65 @@ function DetailView({ orderId }) {
       <div style={{display: 'flex', gap: 40, marginBottom: 40}}>
         <div>
           <div className="mono" style={{color:'#666'}}>TARGET TRAY</div>
-          <div style={{fontSize: '3rem', fontWeight: 'bold', color: 'var(--cyan)', lineHeight:1}}>{trayCode}</div>
+          <div style={{fontSize: '3rem', fontWeight: 'bold', color: 'var(--cyan)', lineHeight:1}}>
+            {data.traycode || "N/A"}
+          </div>
         </div>
         <div>
-          <div className="mono" style={{color:'#666'}}>ORDER REFERENCE</div>
-          <div style={{fontSize: '1.5rem', marginTop: 10}}>{orderId}</div>
-        </div>
-        <div>
-          <div className="mono" style={{color:'#666'}}>STATUS</div>
-          <div style={{fontSize: '1.5rem', marginTop: 10, color: 'var(--green)'}}>{order.order.status}</div>
+           {/* Add Legend for G/M */}
+           <div className="mono" style={{fontSize:'0.7rem', color:'#666', marginBottom:5}}>LEGEND</div>
+           <div style={{display:'flex', gap:10, fontSize:'0.8rem'}}>
+             <span style={{color:'var(--amber)'}}>¦ GROUND</span>
+             <span style={{color:'var(--cyan)'}}>? MEZZANINE</span>
+           </div>
         </div>
       </div>
 
-      <h3 className="mono" style={{color: '#888'}}>PATH TELEMETRY [CLICK NODE TO OVERRIDE]</h3>
-      
+      {/* TIMELINE */}
+      <h3 className="mono" style={{color: '#888'}}>PATH TELEMETRY</h3>
       <div className="timeline-container">
-        {path.timeline && path.timeline.map((node, i) => (
+        {data.timeline && data.timeline.map((node, i) => (
           <div 
             key={i} 
-            className={`t-node ${node.state === 'MATCHED' ? 'active' : ''}`}
-            onClick={() => toggleStation(node.stationid)}
-            title="Click to toggle reached status"
+            className={`t-node type-${node.type} ${node.state === 'MATCHED' ? 'active' : ''}`}
+            onClick={() => handleNodeClick(node)}
+            title={`Station ${node.stationid} (${node.type})`}
           >
+            <div className="node-type-label">{node.type}</div>
             <div className="t-marker"></div>
-            {i < path.timeline.length - 1 && <div className="t-line"></div>}
+            {i < data.timeline.length - 1 && <div className="t-line"></div>}
+            
             <div className="mono" style={{fontSize: '0.8rem', color: node.state==='MATCHED'?'#fff':'#444'}}>
               ST-{node.stationid}
             </div>
-            {node.timestamp && (
-              <div className="mono" style={{fontSize: '0.6rem', color: 'var(--cyan)', marginTop: 5}}>
-                {new Date(node.timestamp).toLocaleTimeString([], {hour12:false})}
-              </div>
+            
+            {/* Show little dot if logs exist */}
+            {node.logs && node.logs.length > 0 && (
+                <div style={{width:6, height:6, background:'var(--red)', borderRadius:'50%', margin:'5px auto'}}></div>
             )}
           </div>
         ))}
       </div>
       
-      <div style={{marginTop: 40, border: '1px solid #333', padding: 20, background: 'rgba(0,0,0,0.5)', flex: 1}}>
+      {/* LOGS PANEL */}
+      <div style={{marginTop: 40, border: '1px solid #333', padding: 20, background: 'rgba(0,0,0,0.5)', flex: 1, overflowY:'auto'}}>
         <div className="mono" style={{color: '#666', borderBottom: '1px solid #333', paddingBottom: 10, marginBottom: 10}}>
           SYSTEM LOGS
         </div>
-        <div className="mono" style={{fontSize: '0.8rem', color: '#888'}}>
-          &gt; Operator Override enabled.<br/>
-          &gt; Monitoring {trayCode}...<br/>
-          {path.timeline.filter(t => t.state==='MATCHED').map(t => (
-            <div key={t.stationid}>
-              &gt; <span className="text-cyan">STATION {t.stationid}</span> CONFIRMED @ {t.timestamp}
-            </div>
-          ))}
+        <div className="mono" style={{fontSize: '0.85rem'}}>
+          {selectedLogs.length === 0 ? (
+             <div style={{color:'#444'}}>&gt; NO LOGS FOUND FOR SELECTION</div>
+          ) : (
+             selectedLogs.map((log, idx) => (
+               <div key={idx} style={{marginBottom: 8, color: log.message.includes("Failure") ? 'var(--red)' : '#888'}}>
+                 <span style={{color:'#555'}}>[{new Date(log.timestamp).toLocaleTimeString()}]</span>
+                 {' '}
+                 <span style={{color: 'var(--cyan)'}}>ST-{log.station || "??"}</span>
+                 {' '}
+                 &gt; {log.message}
+               </div>
+             ))
+          )}
         </div>
       </div>
     </div>

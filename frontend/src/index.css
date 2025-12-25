@@ -259,3 +259,46 @@ body::after {
 }
 .type-G .node-type-label { color: var(--amber); }
 .type-M .node-type-label { color: var(--cyan); }
+
+/* --- Add to src/index.css --- */
+
+/* Node Types */
+.t-node .t-marker {
+  transition: 0.3s all;
+}
+
+/* GROUND (G) - Square/Boxy - Industrial Feel */
+.t-node.type-G .t-marker {
+  border-radius: 2px; /* Slight round, mostly square */
+  transform: rotate(0deg);
+  border-color: var(--amber); /* Amber for Ground */
+  width: 14px; height: 14px;
+}
+.t-node.type-G.active .t-marker {
+  background: var(--amber);
+  box-shadow: 0 0 15px var(--amber);
+}
+
+/* MEZZANINE (M) - Diamond/Sharp - High Tech Feel */
+.t-node.type-M .t-marker {
+  border-radius: 0;
+  transform: rotate(45deg);
+  border-color: var(--cyan); /* Cyan for Mezzanine */
+}
+.t-node.type-M.active .t-marker {
+  background: var(--cyan);
+  box-shadow: 0 0 15px var(--cyan);
+}
+
+/* Type Label */
+.node-type-label {
+  position: absolute;
+  top: -25px;
+  left: 50%;
+  transform: translateX(-50%);
+  font-size: 0.6rem;
+  font-weight: bold;
+  opacity: 0.5;
+}
+.type-G .node-type-label { color: var(--amber); }
+.type-M .node-type-label { color: var(--cyan); }

@@ -65,24 +65,33 @@ def log_action(db, orderid, action, role, reason, stationid=None):
 
 # ---------------- PHASE-2 HELPERS ----------------
 
-def get_expected_path(db, orderid):
+def get_expected_path_with_type(db, orderid):
     """
-    Dynamically discover station column in dashboard table.
+    Returns list of dicts: [{"station": 1, "type": "G"}, ...]
     """
     cols = table_columns(db, "dashboard")
 
+    # 1. Identify Station Column
     station_col = None
     for c in ["stationid", "station_id", "station", "next_station", "to_station"]:
         if c in cols:
             station_col = c
             break
+    
+    # 2. Identify Type Column (if exists)
+    type_col = "type" if "type" in cols else None
 
     if not station_col:
-        return None  # expected path not defined
+        return []
 
+    # 3. Build Query
+    sel = f"{station_col} AS station"
+    if type_col:
+        sel += f", {type_col} AS type"
+    
     rows = db.execute(
         f"""
-        SELECT {station_col} AS station
+        SELECT {sel}
         FROM dashboard
         WHERE orderid = ?
         ORDER BY CAST({station_col} AS INTEGER)
@@ -90,7 +99,14 @@ def get_expected_path(db, orderid):
         (orderid,)
     ).fetchall()
 
-    return [int(r["station"]) for r in rows]
+    # 4. Normalize Result
+    result = []
+    for r in rows:
+        # Default to 'M' if type is missing, or infer based on ID if you prefer
+        st_type = r["type"] if type_col else ("G" if int(r["station"]) <= 16 else "M")
+        result.append({"station": int(r["station"]), "type": st_type})
+        
+    return result
 
 # ---------------- API ----------------
 
@@ -135,23 +151,23 @@ def get_order(orderid: str):
 def search(value: str):
     db = get_db()
 
+    # Always return results as a LIST
+    results = []
+
     # 1?? Exact orderid match
-    order = db.execute(
+    rows = db.execute(
         """
         SELECT orderid, traycode, status
         FROM Ordertable
         WHERE orderid = ?
         """,
         (value,)
-    ).fetchone()
+    ).fetchall()
 
-    if order:
-        return {
-            "mode": "orderid",
-            "results": [dict(order)]
-        }
+    for r in rows:
+        results.append(dict(r))
 
-    # 2?? Traycode match ? return ALL
+    # 2?? Traycode match (tray reuse ? MANY orders)
     rows = db.execute(
         """
         SELECT orderid, traycode, status
@@ -162,13 +178,16 @@ def search(value: str):
         (value,)
     ).fetchall()
 
-    if not rows:
-        raise HTTPException(404, "No order or tray found")
+    for r in rows:
+        d = dict(r)
+        if d["orderid"] not in {x["orderid"] for x in results}:
+            results.append(d)
 
     return {
-        "mode": "traycode",
-        "results": [dict(r) for r in rows]
+        "results": results
     }
+
+
 
 
 
@@ -178,53 +197,110 @@ def search(value: str):
 def phase2_path(orderid: str):
     db = get_db()
 
-    expected = get_expected_path(db, orderid)
+    # 1. Get Expected Path (Planned)
+    expected = get_expected_path_with_type(db, orderid)
+    expected_ids = [e["station"] for e in expected]
 
+    # 2. Get Actual Path (Visited)
     actual_rows = db.execute(
         """
-        SELECT stationid, reachedstatus, timestamp
+        SELECT stationid, reachedstatus, timestamp, type
         FROM orderdetails
         WHERE orderid = ?
+        ORDER BY CAST(stationid AS INTEGER)
         """,
         (orderid,)
     ).fetchall()
 
-    actual_map = {
-        int(r["stationid"]): {
-            "reached": r["reachedstatus"],
-            "timestamp": r["timestamp"]
-        }
-        for r in actual_rows
-    }
+    actual_map = {}
+    for r in actual_rows:
+        try:
+            sid = int(r["stationid"])
+            actual_map[sid] = {
+                "reached": r["reachedstatus"],
+                "timestamp": r["timestamp"],
+                "type": r["type"] # Actual type from orderdetails is most accurate
+            }
+        except:
+            continue
 
-    reached = [
-        int(r["stationid"])
-        for r in actual_rows
-        if r["reachedstatus"] == 1
-    ]
+    # 3. Get Logs & Traycode (for correlation)
+    tray_row = db.execute("SELECT traycode FROM Ordertable WHERE orderid = ?", (orderid,)).fetchone()
+    traycode = tray_row["traycode"] if tray_row else None
+    
+    logs_map = {} # station_id -> [logs]
+    if traycode:
+        # Fetch all logs for this tray
+        all_logs = db.execute(
+            "SELECT * FROM station_17_logs WHERE traycode = ? ORDER BY timestamp", 
+            (traycode,)
+        ).fetchall()
+        
+        # Correlate logs to stations (Time window: +/- 60 seconds)
+        for sid, info in actual_map.items():
+            if not info["timestamp"]: continue
+            st_time = parse_ts(info["timestamp"])
+            
+            for log in all_logs:
+                try:
+                    log_time = parse_ts(log["timestamp"])
+                    delta = abs((log_time - st_time).total_seconds())
+                    if delta <= 60: # 60s window
+                        if sid not in logs_map: logs_map[sid] = []
+                        logs_map[sid].append({
+                            "message": log["response_message"],
+                            "status": log["status_code"],
+                            "timestamp": log["timestamp"]
+                        })
+                except:
+                    continue
 
-    current_station = max(reached) if reached else None
-
+    # 4. Build Timeline
+    # We combine Expected and Actual to show the FULL picture
+    
     timeline = []
+    
+    # Use a set of all involved station IDs to iterate safely
+    all_stations = sorted(list(set(expected_ids) | set(actual_map.keys())))
+    
+    current_station = -1
+    for s in all_stations:
+        if s in actual_map and actual_map[s]["reached"] == 1:
+            current_station = s
 
-    if expected:
-        for s in expected:
-            if s in actual_map and actual_map[s]["reached"] == 1:
+    for s in all_stations:
+        # Determine State
+        state = "PENDING"
+        ts = None
+        st_type = "M" # Default
+        
+        # Check Actual
+        if s in actual_map:
+            act = actual_map[s]
+            st_type = act["type"] or st_type
+            ts = act["timestamp"]
+            if act["reached"] == 1:
                 state = "MATCHED"
-            elif current_station and s < current_station:
-                state = "UNCERTAIN"
-            else:
-                state = "PENDING"
-
-            timeline.append({
-                "stationid": s,
-                "state": state,
-                "timestamp": actual_map.get(s, {}).get("timestamp")
-            })
+            elif current_station > s:
+                state = "SKIPPED" # Was expected but we are past it?
+                
+        # Fallback to Expected type if not visited yet
+        elif s in expected_ids:
+            # Find the type in expected list
+            match = next((x for x in expected if x["station"] == s), None)
+            if match: st_type = match["type"]
+        
+        timeline.append({
+            "stationid": s,
+            "type": st_type, # G or M
+            "state": state,
+            "timestamp": ts,
+            "logs": logs_map.get(s, [])
+        })
 
     return {
         "orderid": orderid,
-        "expected_available": expected is not None,
+        "traycode": traycode,
         "current_station": current_station,
         "timeline": timeline
     }
