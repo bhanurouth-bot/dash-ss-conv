@@ -281,8 +281,8 @@ def phase2_path(orderid: str):
             ts = act["timestamp"]
             if act["reached"] == 1:
                 state = "MATCHED"
-            elif current_station > s:
-                state = "SKIPPED" # Was expected but we are past it?
+            elif s in expected_ids and current_station > s:
+                state = "SKIPPED"# Was expected but we are past it?
                 
         # Fallback to Expected type if not visited yet
         elif s in expected_ids:
@@ -407,8 +407,13 @@ def latest_with_state():
         """
         SELECT o.orderid, o.traycode, o.status
         FROM Ordertable o
+        JOIN (
+          SELECT orderid, MAX(id) AS max_id
+          FROM Ordertable
+          GROUP BY orderid
+        ) x ON o.id = x.max_id
         ORDER BY o.id DESC
-        LIMIT 50
+        LIMIT 50;
         """
     ).fetchall()
 
@@ -513,60 +518,90 @@ def toggle_station_hold(orderid: str, stationid: str):
 def industrial_monitor():
     """
     Single-query efficient fetch for the main dashboard.
-    Returns: Orders + Flow State + Critical Alerts (from logs)
+    Returns: Orders + Flow State + Progress + Critical Alerts
+    ISSUE-3 FIX APPLIED: orders with movement but no dashboard stay visible
     """
     db = get_db()
-    
-    # 1. Get latest 50 orders
-    # FIX: Removed 'o.timestamp' as it does not exist in Ordertable
+
+    # 1️⃣ Latest order usage ONLY (dedup by orderid)
     orders = db.execute(
         """
         SELECT o.orderid, o.traycode, o.status
         FROM Ordertable o
+        JOIN (
+            SELECT orderid, MAX(id) AS max_id
+            FROM Ordertable
+            GROUP BY orderid
+        ) x ON o.id = x.max_id
         ORDER BY o.id DESC
         LIMIT 50
         """
     ).fetchall()
-    
-    # 2. Get recent error logs (last 10 mins) to flag trays
+
+    # 2️⃣ Recent failure logs (tray-level, last 10 minutes)
     recent_errors = db.execute(
         """
-        SELECT traycode, count(*) as err_count
+        SELECT traycode, COUNT(*) AS err_count
         FROM station_17_logs
         WHERE response_message LIKE '%Failure%'
-        AND timestamp > datetime('now', '-10 minutes')
+          AND timestamp > datetime('now', '-10 minutes')
         GROUP BY traycode
         """
     ).fetchall()
+
     error_map = {r["traycode"]: r["err_count"] for r in recent_errors}
 
     result = []
-    
-    for o in orders:
-        # Calculate Flow State
-        expected_cnt = db.execute("SELECT COUNT(*) as c FROM dashboard WHERE orderid=?", (o["orderid"],)).fetchone()["c"]
-        reached_cnt = db.execute("SELECT COUNT(*) as c FROM orderdetails WHERE orderid=? AND reachedstatus=1", (o["orderid"],)).fetchone()["c"]
 
-        flow = "UNKNOWN"
+    for o in orders:
+        orderid = o["orderid"]
+
+        # 3️⃣ Expected stations (planned)
+        expected_cnt = db.execute(
+            "SELECT COUNT(*) AS c FROM dashboard WHERE orderid = ?",
+            (orderid,)
+        ).fetchone()["c"]
+
+        # 4️⃣ Reached stations (actual)
+        reached_cnt = db.execute(
+            """
+            SELECT COUNT(*) AS c
+            FROM orderdetails
+            WHERE orderid = ? AND reachedstatus = 1
+            """,
+            (orderid,)
+        ).fetchone()["c"]
+
+        # 5️⃣ FLOW STATE LOGIC (FIXED)
         if expected_cnt > 0:
             if reached_cnt >= expected_cnt:
-                flow = "COMPLETED"
+                flow_state = "COMPLETED"
             else:
-                flow = "IN_PROCESS"
-        
-        # Calculate Progress %
-        progress = 0
+                flow_state = "IN_PROCESS"
+        else:
+            # 🔥 ISSUE-3 FIX
+            if reached_cnt > 0:
+                flow_state = "IN_PROCESS"
+            else:
+                flow_state = "UNKNOWN"
+
+        # 6️⃣ PROGRESS CALCULATION (SAFE)
         if expected_cnt > 0:
             progress = int((reached_cnt / expected_cnt) * 100)
-            if progress > 100: progress = 100
+            if progress > 100:
+                progress = 100
+        else:
+            # 🔥 ISSUE-3 FIX: show life, not zero
+            progress = 10 if reached_cnt > 0 else 0
 
         result.append({
-            "orderid": o["orderid"],
+            "orderid": orderid,
             "traycode": o["traycode"],
             "status": o["status"],
-            "flow_state": flow,
+            "flow_state": flow_state,
             "progress": progress,
             "has_error": error_map.get(o["traycode"], 0) > 0
         })
 
     return result
+
