@@ -1,33 +1,58 @@
-import sqlite3
-from pathlib import Path
-from datetime import datetime
-
+import datetime
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-# -------------------- DB PATH --------------------
+import MySQLdb
+from MySQLdb.cursors import DictCursor
+from dbutils.pooled_db import PooledDB
 
-DB_PATH = Path(__file__).parent / "31-10.db"
+# from backend.db import get_db
 
-# -------------------- DB CONNECTION --------------------
+mysql_pool = PooledDB(
+    creator=MySQLdb,
+    maxconnections=8,
+    mincached=2,
+    maxcached=4,
+    blocking=True,
+    host="192.168.1.113",
+    user="dashboard",
+    passwd="12345",
+    db="flask_app",
+    charset="utf8mb4",
+    cursorclass=MySQLdb.cursors.DictCursor,
+    # autocommit=True
+)
 
 def get_db():
     """
-    Safe SQLite connection for FastAPI.
-    Uses rollback journal + busy timeout.
+    Returns a pooled MySQL connection.
+    Caller does NOT close it manually.
     """
-    conn = sqlite3.connect(
-        DB_PATH,
-        timeout=30,
-        check_same_thread=False
-    )
-    conn.row_factory = sqlite3.Row
+    return mysql_pool.connection()
 
-    # Wait instead of failing when locked
-    conn.execute("PRAGMA busy_timeout = 30000;")
+def db_execute(db, query, params=None):
+    cur = db.cursor(MySQLdb.cursors.DictCursor)
+    cur.execute(query, params or ())
+    return cur
 
-    return conn
+
+def db_fetchone(db, query, params=None):
+    cur = db_execute(db, query, params)
+    row = cur.fetchone()
+    cur.close()
+    return row
+
+def db_fetchall(db, query, params=None):
+    cur = db_execute(db, query, params)
+    rows = cur.fetchall()
+    cur.close()
+    return rows
+
+def db_exec(db, query, params=None):
+    cur = db_execute(db, query, params)
+    cur.close()
+
 
 # -------------------- APP --------------------
 
@@ -41,19 +66,37 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
 # -------------------- UTILS --------------------
 
+
 def parse_ts(ts):
-    return datetime.fromisoformat(ts)
+    if isinstance(ts, datetime.datetime):
+        return ts
+    return datetime.datetime.fromisoformat(ts)
 
 def table_columns(db, table):
-    return [c["name"] for c in db.execute(f"PRAGMA table_info({table})")]
+    rows = db_fetchall(
+        db,
+        """
+        SELECT COLUMN_NAME AS name
+        FROM INFORMATION_SCHEMA.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE()
+          AND TABLE_NAME = %s
+        """,
+        (table,)
+    )
+    return [r["name"] for r in rows]
+
+
 
 # -------------------- MODELS --------------------
 
 class DevLogin(BaseModel):
-    mode: str  # admin / viewer
-
+    mode: str
 
 class StationAction(BaseModel):
     orderid: str
@@ -69,16 +112,17 @@ class OrderAction(BaseModel):
 
 # ---------------- HELPERS ----------------
 
-def require_admin(role: str):
+def require_admin(role):
     if role != "admin":
         raise HTTPException(403, "Admin only")
 
 def log_action(db, orderid, action, role, reason, stationid=None):
-    db.execute(
+    db_exec(
+        db,
         """
         INSERT INTO user_activity
         (orderid, action, stationid, role, reason, timestamp)
-        VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+        VALUES (%s, %s, %s, %s, %s, NOW())
         """,
         (orderid, action, stationid, role, reason)
     )
@@ -109,15 +153,15 @@ def get_expected_path_with_type(db, orderid):
     if type_col:
         sel += f", {type_col} AS type"
     
-    rows = db.execute(
+    rows = db_fetchall(db,
         f"""
         SELECT {sel}
         FROM dashboard
-        WHERE orderid = ?
+        WHERE orderid = %s
         ORDER BY CAST({station_col} AS INTEGER)
         """,
         (orderid,)
-    ).fetchall()
+    )
 
     # 4. Normalize Result
     result = []
@@ -140,72 +184,56 @@ def login(data: DevLogin):
 def get_order(orderid: str):
     db = get_db()
 
-    order = db.execute(
-        """
-        SELECT orderid, traycode, status
-        FROM Ordertable
-        WHERE orderid = ?
-        """,
+    order = db_fetchone(
+        db,
+        "SELECT orderid, traycode, status FROM Ordertable WHERE orderid = %s",
         (orderid,)
-    ).fetchone()
-
+    )
     if not order:
         raise HTTPException(404)
 
-    stations = db.execute(
+    stations = db_fetchall(
+        db,
         """
         SELECT stationid, reachedstatus, holdstatus, type, timestamp
         FROM orderdetails
-        WHERE orderid = ?
-        ORDER BY CAST(stationid AS INTEGER)
+        WHERE orderid = %s
+        ORDER BY CAST(stationid AS UNSIGNED)
         """,
         (orderid,)
-    ).fetchall()
+    )
 
-    return {
-        "order": dict(order),
-        "stations": [dict(s) for s in stations],
-    }
+    return {"order": order, "stations": stations}
 
 @app.get("/search/{value}")
 def search(value: str):
     db = get_db()
-
-    # Always return results as a LIST
     results = []
 
-    # 1?? Exact orderid match
-    rows = db.execute(
-        """
-        SELECT orderid, traycode, status
-        FROM Ordertable
-        WHERE orderid = ?
-        """,
+    rows = db_fetchall(
+        db,
+        "SELECT orderid, traycode, status FROM Ordertable WHERE orderid = %s",
         (value,)
-    ).fetchall()
+    )
+    results.extend(rows)
 
-    for r in rows:
-        results.append(dict(r))
-
-    # 2?? Traycode match (tray reuse ? MANY orders)
-    rows = db.execute(
+    rows = db_fetchall(
+        db,
         """
         SELECT orderid, traycode, status
         FROM Ordertable
-        WHERE traycode = ?
+        WHERE traycode = %s
         ORDER BY id DESC
         """,
         (value,)
-    ).fetchall()
+    )
 
+    seen = {r["orderid"] for r in results}
     for r in rows:
-        d = dict(r)
-        if d["orderid"] not in {x["orderid"] for x in results}:
-            results.append(d)
+        if r["orderid"] not in seen:
+            results.append(r)
 
-    return {
-        "results": results
-    }
+    return {"results": results}
 
 
 
@@ -217,126 +245,61 @@ def search(value: str):
 def phase2_path(orderid: str):
     db = get_db()
 
-    # 1. Get Expected Path (Planned)
-    expected = get_expected_path_with_type(db, orderid)
-    expected_ids = [e["station"] for e in expected]
-
-    # 2. Get Actual Path (Visited)
-    actual_rows = db.execute(
+    rows = db_fetchall(
+        db,
         """
-        SELECT stationid, reachedstatus, timestamp, type
-        FROM orderdetails
-        WHERE orderid = ?
-        ORDER BY CAST(stationid AS INTEGER)
+        SELECT
+            od.stationid AS station_id,
+            od.reachedstatus AS reached,
+            od.holdstatus AS hold,
+            od.timestamp AS reached_ts,
+            MAX(sl.timestamp) AS last_seen_ts
+        FROM orderdetails od
+        LEFT JOIN station_17_logs sl
+            ON sl.station_id = od.stationid
+           AND sl.traycode = (
+                SELECT traycode
+                FROM Ordertable
+                WHERE orderid = od.orderid
+           )
+        WHERE od.orderid = %s
+        GROUP BY
+            od.stationid,
+            od.reachedstatus,
+            od.holdstatus,
+            od.timestamp
+        ORDER BY od.timestamp
         """,
         (orderid,)
-    ).fetchall()
-
-    actual_map = {}
-    for r in actual_rows:
-        try:
-            sid = int(r["stationid"])
-            actual_map[sid] = {
-                "reached": r["reachedstatus"],
-                "timestamp": r["timestamp"],
-                "type": r["type"] # Actual type from orderdetails is most accurate
-            }
-        except:
-            continue
-
-    # 3. Get Logs & Traycode (for correlation)
-    tray_row = db.execute("SELECT traycode FROM Ordertable WHERE orderid = ?", (orderid,)).fetchone()
-    traycode = tray_row["traycode"] if tray_row else None
-    
-    logs_map = {} # station_id -> [logs]
-    if traycode:
-        # Fetch all logs for this tray
-        all_logs = db.execute(
-            "SELECT * FROM station_17_logs WHERE traycode = ? ORDER BY timestamp", 
-            (traycode,)
-        ).fetchall()
-        
-        # Correlate logs to stations (Time window: +/- 60 seconds)
-        for sid, info in actual_map.items():
-            if not info["timestamp"]: continue
-            st_time = parse_ts(info["timestamp"])
-            
-            for log in all_logs:
-                try:
-                    log_time = parse_ts(log["timestamp"])
-                    delta = abs((log_time - st_time).total_seconds())
-                    if delta <= 60: # 60s window
-                        if sid not in logs_map: logs_map[sid] = []
-                        logs_map[sid].append({
-                            "message": log["response_message"],
-                            "status": log["status_code"],
-                            "timestamp": log["timestamp"]
-                        })
-                except:
-                    continue
-
-    # 4. Build Timeline
-    # We combine Expected and Actual to show the FULL picture
-    
-    timeline = []
-    
-    # Use a set of all involved station IDs to iterate safely
-    all_stations = sorted(list(set(expected_ids) | set(actual_map.keys())))
-    
-    current_station = -1
-    for s in all_stations:
-        if s in actual_map and actual_map[s]["reached"] == 1:
-            current_station = s
-
-    for s in all_stations:
-        # Determine State
-        state = "PENDING"
-        ts = None
-        st_type = "M" # Default
-        
-        # Check Actual
-        if s in actual_map:
-            act = actual_map[s]
-            st_type = act["type"] or st_type
-            ts = act["timestamp"]
-            if act["reached"] == 1:
-                state = "MATCHED"
-            elif s in expected_ids and current_station > s:
-                state = "SKIPPED"# Was expected but we are past it?
-                
-        # Fallback to Expected type if not visited yet
-        elif s in expected_ids:
-            # Find the type in expected list
-            match = next((x for x in expected if x["station"] == s), None)
-            if match: st_type = match["type"]
-        
-        timeline.append({
-            "stationid": s,
-            "type": st_type, # G or M
-            "state": state,
-            "timestamp": ts,
-            "logs": logs_map.get(s, [])
-        })
+    )
 
     return {
         "orderid": orderid,
-        "traycode": traycode,
-        "current_station": current_station,
-        "timeline": timeline
+        "stations": [
+            {
+                "stationId": r["station_id"],
+                "reached": bool(r["reached"]),
+                "hold": bool(r["hold"]),
+                "reachedTs": r["reached_ts"].isoformat() if r["reached_ts"] else None,
+                "lastSeenTs": r["last_seen_ts"].isoformat() if r["last_seen_ts"] else None,
+            }
+            for r in rows
+        ]
     }
+
 
 # ---------------- HISTORY ----------------
 @app.get("/latest")
 def latest_trays():
     db = get_db()
-    rows = db.execute(
+    rows = db_fetchall(db,
         """
         SELECT orderid, traycode, status
         FROM Ordertable
         ORDER BY id DESC
         LIMIT 20
         """
-    ).fetchall()
+    ) 
 
     return [dict(r) for r in rows]
 
@@ -344,15 +307,15 @@ def latest_trays():
 @app.get("/tray/{traycode}/history")
 def tray_history(traycode: str):
     db = get_db()
-    rows = db.execute(
+    rows = db_fetchall(db,
         """
         SELECT orderid, status
         FROM Ordertable
-        WHERE traycode = ?
+        WHERE traycode = %s
         ORDER BY id DESC
         """,
         (traycode,)
-    ).fetchall()
+    ) 
 
     return [dict(r) for r in rows]
 
@@ -361,35 +324,34 @@ def correlated_logs(orderid: str):
     db = get_db()
 
     # Get traycode
-    order = db.execute(
-        "SELECT traycode FROM Ordertable WHERE orderid = ?",
-        (orderid,)
-    ).fetchone()
-
-    if not order:
-        raise HTTPException(404)
+    order = db_fetchone(
+    db,
+    "SELECT traycode FROM Ordertable WHERE orderid = %s",
+    (orderid,)
+)
 
     traycode = order["traycode"]
 
+
     # Get station reach times
-    stations = db.execute(
+    stations = db_fetchall(db,
         """
         SELECT stationid, timestamp
         FROM orderdetails
-        WHERE orderid = ? AND timestamp IS NOT NULL
+        WHERE orderid = %s AND timestamp IS NOT NULL
         """,
         (orderid,)
-    ).fetchall()
+    ) 
 
     # Get logs for tray
-    logs = db.execute(
+    logs = db_fetchall(db,
         """
         SELECT station_id, response_message, status_code, timestamp
         FROM station_17_logs
-        WHERE traycode = ?
+        WHERE traycode = %s
         """,
         (traycode,)
-    ).fetchall()
+    ) 
 
     result = []
 
@@ -423,7 +385,7 @@ def correlated_logs(orderid: str):
 def latest_with_state():
     db = get_db()
 
-    orders = db.execute(
+    orders = db_fetchall(db,
         """
         SELECT o.orderid, o.traycode, o.status
         FROM Ordertable o
@@ -435,30 +397,30 @@ def latest_with_state():
         ORDER BY o.id DESC
         LIMIT 50;
         """
-    ).fetchall()
+    )
 
     result = []
 
     for o in orders:
         # expected stations from dashboard
-        expected = db.execute(
+        expected = db_fetchall(db,
             """
             SELECT COUNT(*) AS cnt
             FROM dashboard
-            WHERE orderid = ?
+            WHERE orderid = %s
             """,
             (o["orderid"],)
-        ).fetchone()["cnt"]
+        )["cnt"]
 
         # reached stations
-        reached = db.execute(
+        reached = db_fetchall(db,
             """
             SELECT COUNT(*) AS cnt
             FROM orderdetails
-            WHERE orderid = ? AND reachedstatus = 1
+            WHERE orderid = %s AND reachedstatus = 1
             """,
             (o["orderid"],)
-        ).fetchone()["cnt"]
+        )["cnt"]
 
         if expected == 0:
             state = "UNKNOWN"
@@ -479,162 +441,156 @@ def latest_with_state():
 @app.post("/order/{orderid}/toggle_open_close")
 def toggle_open_close(orderid: str):
     db = get_db()
-    try:
-        # 1️⃣ Find latest row for this order
-        row = db.execute(
-            """
-            SELECT id, status
-            FROM Ordertable
-            WHERE orderid = ?
-            ORDER BY id DESC
-            LIMIT 1
-            """,
-            (orderid,)
-        ).fetchone()
 
-        if not row:
-            return {"ok": False, "error": "Order not found"}
+    row = db_fetchone(
+        db,
+        """
+        SELECT id, status
+        FROM Ordertable
+        WHERE orderid = %s
+        ORDER BY id DESC
+        LIMIT 1
+        """,
+        (orderid,)
+    )
+    if not row:
+        raise HTTPException(404)
 
-        # 2️⃣ Toggle ONLY that row
-        db.execute(
-            """
-            UPDATE Ordertable
-            SET status = CASE
-                WHEN UPPER(status) = 'OPEN' THEN 'CLOSE'
-                ELSE 'OPEN'
-            END
-            WHERE id = ?
-            """,
-            (row["id"],)
-        )
-
-        db.commit()
-    finally:
-        db.close()
+    db_exec(
+        db,
+        """
+        UPDATE Ordertable
+        SET status = CASE
+            WHEN UPPER(status) = 'OPEN' THEN 'CLOSE'
+            ELSE 'OPEN'
+        END
+        WHERE id = %s
+        """,
+        (row["id"],)
+    )
 
     return {"ok": True}
-
 
 
 @app.post("/order/{orderid}/station/{stationid}/toggle_reached")
 def toggle_station_reached(orderid: str, stationid: str):
     db = get_db()
-    try:
-        row = db.execute(
-            """
-            SELECT id, reachedstatus
-            FROM orderdetails
-            WHERE orderid = ? AND stationid = ?
-            ORDER BY id DESC
-            LIMIT 1
-            """,
-            (orderid, stationid)
-        ).fetchone()
 
-        if not row:
-            return {"ok": False, "error": "Station not found"}
+    row = db_fetchone(
+        db,
+        """
+        SELECT id, reachedstatus
+        FROM orderdetails
+        WHERE orderid = %s AND stationid = %s
+        ORDER BY id DESC
+        LIMIT 1
+        """,
+        (orderid, stationid)
+    )
+    if not row:
+        raise HTTPException(404)
 
-        db.execute(
-            """
-            UPDATE orderdetails
-            SET reachedstatus = CASE
-                WHEN reachedstatus = 1 THEN 0
-                ELSE 1
-            END
-            WHERE id = ?
-            """,
-            (row["id"],)
-        )
-
-        db.commit()
-    finally:
-        db.close()
+    db_exec(
+        db,
+        """
+        UPDATE orderdetails
+        SET reachedstatus = NOT reachedstatus
+        WHERE id = %s
+        """,
+        (row["id"],)
+    )
 
     return {"ok": True}
 
+
+@app.post("/order/{orderid}/station/{stationid}/toggle_hold")
+def toggle_station_hold(orderid: str, stationid: str):
+    db = get_db()
+
+    row = db_fetchone(
+        db,
+        """
+        SELECT id, holdstatus
+        FROM orderdetails
+        WHERE orderid = %s AND stationid = %s
+        ORDER BY id DESC
+        LIMIT 1
+        """,
+        (orderid, stationid)
+    )
+    if not row:
+        raise HTTPException(404)
+
+    db_exec(
+        db,
+        """
+        UPDATE orderdetails
+        SET holdstatus = NOT holdstatus
+        WHERE id = %s
+        """,
+        (row["id"],)
+    )
+
+    return {"ok": True}
 
 
 # ---------------- OPTIMIZED DASHBOARD ENDPOINT ----------------
 @app.get("/industrial/monitor")
 def industrial_monitor():
-    """
-    Optimized dashboard endpoint.
-    - Always shows latest tray activity on top
-    - One row per order (tray reuse safe)
-    - Low DB load
-    """
     db = get_db()
 
-    # 1️⃣ Fetch latest row per order, ordered by recency (LOW LOAD)
-    orders = db.execute(
+    orders = db_fetchall(
+        db,
         """
         SELECT o.orderid, o.traycode, o.status, o.id
         FROM Ordertable o
         JOIN (
-            SELECT orderid, MAX(id) AS max_id
+            SELECT orderid, MAX(id) max_id
             FROM Ordertable
             GROUP BY orderid
-        ) latest ON o.id = latest.max_id
+        ) x ON o.id = x.max_id
         ORDER BY o.id DESC
         LIMIT 50
         """
-    ).fetchall()
+    )
 
-    # 2️⃣ Recent failures (tray-level, last 10 minutes only)
-    recent_errors = db.execute(
+    errors = db_fetchall(
+        db,
         """
-        SELECT traycode, COUNT(*) AS err_count
+        SELECT traycode, COUNT(*) cnt
         FROM station_17_logs
-        WHERE response_message LIKE '%Failure%'
-          AND timestamp > datetime('now', '-10 minutes')
+        WHERE response_message LIKE '%%Failure%%'
+          AND timestamp > NOW() - INTERVAL 10 MINUTE
         GROUP BY traycode
         """
-    ).fetchall()
+    )
 
-    error_map = {r["traycode"]: r["err_count"] for r in recent_errors}
+    err_map = {r["traycode"]: r["cnt"] for r in errors}
 
     result = []
-
     for o in orders:
-        orderid = o["orderid"]
+        expected = db_fetchone(
+            db,
+            "SELECT COUNT(*) cnt FROM dashboard WHERE orderid = %s",
+            (o["orderid"],)
+        )["cnt"]
 
-        # 3️⃣ Expected stations (planned)
-        expected_cnt = db.execute(
-            "SELECT COUNT(*) FROM dashboard WHERE orderid = ?",
-            (orderid,)
-        ).fetchone()[0]
+        reached = db_fetchone(
+            db,
+            "SELECT COUNT(*) cnt FROM orderdetails WHERE orderid = %s AND reachedstatus = 1",
+            (o["orderid"],)
+        )["cnt"]
 
-        # 4️⃣ Reached stations (actual)
-        reached_cnt = db.execute(
-            """
-            SELECT COUNT(*)
-            FROM orderdetails
-            WHERE orderid = ? AND reachedstatus = 1
-            """,
-            (orderid,)
-        ).fetchone()[0]
-
-        # 5️⃣ Flow state (ISSUE-3 FIX INCLUDED)
-        if expected_cnt > 0:
-            flow_state = "COMPLETED" if reached_cnt >= expected_cnt else "IN_PROCESS"
-        else:
-            flow_state = "IN_PROCESS" if reached_cnt > 0 else "UNKNOWN"
-
-        # 6️⃣ Progress calculation (safe + visible)
-        if expected_cnt > 0:
-            progress = int((reached_cnt / expected_cnt) * 100)
-            if progress > 100:
-                progress = 100
-        else:
-            progress = 10 if reached_cnt > 0 else 0
+        state = "COMPLETED" if expected and reached >= expected else "IN_PROCESS"
+        progress = int((reached / expected) * 100) if expected else 0
 
         result.append({
-            "orderid": orderid,
+            "orderid": o["orderid"],
             "traycode": o["traycode"],
             "status": o["status"],
-            "flow_state": flow_state,
-            "progress": progress,
-            "has_error": error_map.get(o["traycode"], 0) > 0
+            "flow_state": state,
+            "progress": min(progress, 100),
+            "has_error": err_map.get(o["traycode"], 0) > 0
         })
 
     return result
@@ -648,15 +604,16 @@ def poll_events(
     events = []
 
     # 1️⃣ New tray assignments
-    new_orders = db.execute(
+    new_orders = db_fetchall(
+        db,
         """
         SELECT id, traycode, orderid
         FROM Ordertable
-        WHERE id > ?
+        WHERE id > %s
         ORDER BY id ASC
         """,
         (last_order_id,)
-    ).fetchall()
+    ) 
 
     for r in new_orders:
         events.append({
@@ -666,16 +623,18 @@ def poll_events(
         })
 
     # 2️⃣ Filtered failure notifications (STRICT RULES)
-    new_failures = db.execute(
+    new_failures = db_fetchall(
+        db,
         """
-        SELECT id, traycode, response_message
+        SELECT id, traycode, response_message, timestamp
         FROM station_17_logs
-        WHERE id > ?
-          AND response_message LIKE '%Failure%'
+        WHERE id > %s
+          AND response_message LIKE '%%Failure%%'
         ORDER BY id ASC
         """,
         (last_log_id,)
-    ).fetchall()
+    )
+
 
     for r in new_failures:
         msg = r["response_message"] or ""

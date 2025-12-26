@@ -15,6 +15,8 @@ function DashboardView() {
   const [data, setData] = useState([])
   const [filter, setFilter] = useState("")
   const [mode, setMode] = useState("tray")
+  const [searchResults, setSearchResults] = useState([])
+
   const [lastTick, setLastTick] = useState(Date.now())
 
   /* -------- NOTIFICATIONS -------- */
@@ -67,6 +69,24 @@ function DashboardView() {
     fetchData()
     pollNotifications()
 
+    const searchBackend = async (value) => {
+  if (!value) {
+    setSearchResults([])
+    return
+  }
+
+  try {
+    const res = await fetch(`${API}/search/${value}`)
+    if (res.ok) {
+      const json = await res.json()
+      setSearchResults(json.results || [])
+    }
+  } catch (e) {
+    console.error("SEARCH FAIL", e)
+  }
+}
+
+
     const dashInt = setInterval(fetchData, 3000)
     const notifInt = setInterval(pollNotifications, 4000)
 
@@ -84,11 +104,18 @@ function DashboardView() {
   }
 
   /* -------- FILTERED DASHBOARD -------- */
-  const filtered = data.filter(item => {
-    if (!filter) return true
-    const val = mode === "tray" ? item.traycode : item.orderid
-    return val?.toLowerCase().includes(filter.toLowerCase())
-  })
+  const cardsToRender =
+  searchResults.length > 0
+    ? searchResults.map(r => ({
+        orderid: r.orderid,
+        traycode: r.traycode,
+        status: r.status,
+        flow_state: "SEARCH_RESULT",
+        progress: 0,
+        has_error: false
+      }))
+    : data
+
 
   /* -------- FILTERED NOTIFICATIONS -------- */
   const filteredNotifications = notifications.filter(n =>
@@ -114,8 +141,13 @@ function DashboardView() {
           className="cyber-input"
           placeholder={`SEARCH ${mode}`}
           value={filter}
-          onChange={e => setFilter(e.target.value)}
+          onChange={e => {
+            const val = e.target.value
+            setFilter(val)
+            searchBackend(val)
+          }}
         />
+
       </div>
 
       {/* DASHBOARD + NOTIFICATIONS */}
@@ -123,7 +155,7 @@ function DashboardView() {
 
         {/* DASHBOARD GRID */}
         <div className="hex-grid">
-          {filtered.map(item => (
+          {cardsToRender.map(item => (
             <div
               key={item.orderid}
               className={`cyber-card status-${item.has_error ? "ISSUE" : item.flow_state}`}
@@ -208,16 +240,44 @@ function DetailView({ orderId }) {
   const [loading, setLoading] = useState(false)
 
   const load = async () => {
-    const res = await fetch(`${API}/phase2/path/${orderId}`)
-    if (res.ok) {
-      setData(await res.json())
-      setSelectedStation(null)
-    }
-  }
+  const res = await fetch(`${API}/phase2/path/${orderId}`)
+  if (!res.ok) return
 
+  const raw = await res.json()
+
+  const normalizedStations = (raw.stations ?? [])
+  .map(s => {
+    const sid = s.stationid ?? s.station_id
+
+    return {
+      station_id: sid !== undefined && sid !== null ? Number(sid) : null,
+      reached: Number(s.reachedstatus) === 1,
+      hold: Number(s.holdstatus) === 1,
+      reached_ts: s.timestamp
+    }
+  })
+  .filter(s => Number.isFinite(s.station_id))
+
+
+
+
+  setData({
+    ...raw,
+    timeline: normalizedStations
+  })
+
+  setSelectedStation(null)
+}
+
+//   useEffect(() => {
+//   fetch(`/phase2/path/${orderId}`)
+//     .then(res => res.json())
+//     .then(setJourney);
+// }, [orderId]);
   useEffect(() => {
-    load()
-  }, [orderId])
+  load()
+}, [orderId])
+
 
   const apiCall = async (url) => {
     console.log("API CALL:", url)
@@ -257,27 +317,23 @@ function DetailView({ orderId }) {
         </h3>
 
         <div className="timeline-container">
-          {data.timeline.map((node, idx) => (
+          {data.timeline.map(node => (
             <div
-              key={idx}
-              className={`t-node type-${node.type} ${
-                node.state === "MATCHED" ? "active" : ""
+              key={`station-${node.station_id}`}   // 👈 explicit unique key
+              className={`t-node ${
+                node.hold
+                  ? "hold"
+                  : node.reached
+                  ? "active"
+                  : "pending"
               }`}
               onClick={() => setSelectedStation(node)}
-              style={{
-                cursor: "pointer",
-                border:
-                  selectedStation?.stationid === node.stationid
-                    ? "1px solid var(--cyan)"
-                    : "none"
-              }}
             >
-              <div className="node-type-label">{node.type}</div>
-              <div className="t-marker"></div>
-              {idx < data.timeline.length - 1 && <div className="t-line"></div>}
-              <div className="mono">ST-{node.stationid}</div>
+              <div className="t-marker" />
+              <div className="mono">ST-{node.station_id}</div>
             </div>
           ))}
+
         </div>
       </div>
 
@@ -310,7 +366,8 @@ function DetailView({ orderId }) {
             e.stopPropagation()
             if (!data.timeline.length) return
             const lastStation =
-              data.timeline[data.timeline.length - 1].stationid
+              data.timeline[data.timeline.length - 1].station_id
+
             apiCall(
               `${API}/order/${orderId}/station/${lastStation}/toggle_reached`
             )
@@ -324,8 +381,9 @@ function DetailView({ orderId }) {
         {selectedStation ? (
           <>
             <div className="mono">
-              SELECTED STATION: {selectedStation.stationid}
+              SELECTED STATION: {selectedStation.station_id}
             </div>
+
 
             <button
               className="cyber-btn"
@@ -335,7 +393,7 @@ function DetailView({ orderId }) {
               onClick={(e) => {
                 e.stopPropagation()
                 apiCall(
-                  `${API}/order/${orderId}/station/${selectedStation.stationid}/toggle_reached`
+                   `${API}/order/${orderId}/station/${selectedStation.station_id}/toggle_reached`
                 )
               }}
             >
