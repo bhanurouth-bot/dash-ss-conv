@@ -517,28 +517,29 @@ def toggle_station_hold(orderid: str, stationid: str):
 @app.get("/industrial/monitor")
 def industrial_monitor():
     """
-    Single-query efficient fetch for the main dashboard.
-    Returns: Orders + Flow State + Progress + Critical Alerts
-    ISSUE-3 FIX APPLIED: orders with movement but no dashboard stay visible
+    Optimized dashboard endpoint.
+    - Always shows latest tray activity on top
+    - One row per order (tray reuse safe)
+    - Low DB load
     """
     db = get_db()
 
-    # 1️⃣ Latest order usage ONLY (dedup by orderid)
+    # 1️⃣ Fetch latest row per order, ordered by recency (LOW LOAD)
     orders = db.execute(
         """
-        SELECT o.orderid, o.traycode, o.status
+        SELECT o.orderid, o.traycode, o.status, o.id
         FROM Ordertable o
         JOIN (
             SELECT orderid, MAX(id) AS max_id
             FROM Ordertable
             GROUP BY orderid
-        ) x ON o.id = x.max_id
+        ) latest ON o.id = latest.max_id
         ORDER BY o.id DESC
         LIMIT 50
         """
     ).fetchall()
 
-    # 2️⃣ Recent failure logs (tray-level, last 10 minutes)
+    # 2️⃣ Recent failures (tray-level, last 10 minutes only)
     recent_errors = db.execute(
         """
         SELECT traycode, COUNT(*) AS err_count
@@ -558,40 +559,32 @@ def industrial_monitor():
 
         # 3️⃣ Expected stations (planned)
         expected_cnt = db.execute(
-            "SELECT COUNT(*) AS c FROM dashboard WHERE orderid = ?",
+            "SELECT COUNT(*) FROM dashboard WHERE orderid = ?",
             (orderid,)
-        ).fetchone()["c"]
+        ).fetchone()[0]
 
         # 4️⃣ Reached stations (actual)
         reached_cnt = db.execute(
             """
-            SELECT COUNT(*) AS c
+            SELECT COUNT(*)
             FROM orderdetails
             WHERE orderid = ? AND reachedstatus = 1
             """,
             (orderid,)
-        ).fetchone()["c"]
+        ).fetchone()[0]
 
-        # 5️⃣ FLOW STATE LOGIC (FIXED)
+        # 5️⃣ Flow state (ISSUE-3 FIX INCLUDED)
         if expected_cnt > 0:
-            if reached_cnt >= expected_cnt:
-                flow_state = "COMPLETED"
-            else:
-                flow_state = "IN_PROCESS"
+            flow_state = "COMPLETED" if reached_cnt >= expected_cnt else "IN_PROCESS"
         else:
-            # 🔥 ISSUE-3 FIX
-            if reached_cnt > 0:
-                flow_state = "IN_PROCESS"
-            else:
-                flow_state = "UNKNOWN"
+            flow_state = "IN_PROCESS" if reached_cnt > 0 else "UNKNOWN"
 
-        # 6️⃣ PROGRESS CALCULATION (SAFE)
+        # 6️⃣ Progress calculation (safe + visible)
         if expected_cnt > 0:
             progress = int((reached_cnt / expected_cnt) * 100)
             if progress > 100:
                 progress = 100
         else:
-            # 🔥 ISSUE-3 FIX: show life, not zero
             progress = 10 if reached_cnt > 0 else 0
 
         result.append({
@@ -604,4 +597,5 @@ def industrial_monitor():
         })
 
     return result
+
 
