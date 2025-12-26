@@ -1,11 +1,35 @@
-from fastapi import FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
 import sqlite3
 from pathlib import Path
 from datetime import datetime
 
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+
+# -------------------- DB PATH --------------------
+
 DB_PATH = Path(__file__).parent / "31-10.db"
+
+# -------------------- DB CONNECTION --------------------
+
+def get_db():
+    """
+    Safe SQLite connection for FastAPI.
+    Uses rollback journal + busy timeout.
+    """
+    conn = sqlite3.connect(
+        DB_PATH,
+        timeout=30,
+        check_same_thread=False
+    )
+    conn.row_factory = sqlite3.Row
+
+    # Wait instead of failing when locked
+    conn.execute("PRAGMA busy_timeout = 30000;")
+
+    return conn
+
+# -------------------- APP --------------------
 
 app = FastAPI(title="Conveyor Dashboard API")
 
@@ -17,12 +41,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# ---------------- DB ----------------
-
-def get_db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
+# -------------------- UTILS --------------------
 
 def parse_ts(ts):
     return datetime.fromisoformat(ts)
@@ -30,10 +49,11 @@ def parse_ts(ts):
 def table_columns(db, table):
     return [c["name"] for c in db.execute(f"PRAGMA table_info({table})")]
 
-# ---------------- MODELS ----------------
+# -------------------- MODELS --------------------
 
 class DevLogin(BaseModel):
     mode: str  # admin / viewer
+
 
 class StationAction(BaseModel):
     orderid: str
@@ -459,59 +479,80 @@ def latest_with_state():
 @app.post("/order/{orderid}/toggle_open_close")
 def toggle_open_close(orderid: str):
     db = get_db()
+    try:
+        # 1️⃣ Find latest row for this order
+        row = db.execute(
+            """
+            SELECT id, status
+            FROM Ordertable
+            WHERE orderid = ?
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (orderid,)
+        ).fetchone()
 
-    db.execute(
-        """
-        UPDATE Ordertable
-        SET status = CASE
-            WHEN UPPER(status) = 'OPEN' THEN 'CLOSE'
-            ELSE 'OPEN'
-        END
-        WHERE orderid = ?
-        """,
-        (orderid,)
-    )
-    db.commit()
+        if not row:
+            return {"ok": False, "error": "Order not found"}
+
+        # 2️⃣ Toggle ONLY that row
+        db.execute(
+            """
+            UPDATE Ordertable
+            SET status = CASE
+                WHEN UPPER(status) = 'OPEN' THEN 'CLOSE'
+                ELSE 'OPEN'
+            END
+            WHERE id = ?
+            """,
+            (row["id"],)
+        )
+
+        db.commit()
+    finally:
+        db.close()
 
     return {"ok": True}
+
+
 
 @app.post("/order/{orderid}/station/{stationid}/toggle_reached")
 def toggle_station_reached(orderid: str, stationid: str):
     db = get_db()
+    try:
+        row = db.execute(
+            """
+            SELECT id, reachedstatus
+            FROM orderdetails
+            WHERE orderid = ? AND stationid = ?
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (orderid, stationid)
+        ).fetchone()
 
-    db.execute(
-        """
-        UPDATE orderdetails
-        SET reachedstatus = CASE
-            WHEN reachedstatus = 1 THEN 0
-            ELSE 1
-        END
-        WHERE orderid = ? AND stationid = ?
-        """,
-        (orderid, stationid)
-    )
-    db.commit()
+        if not row:
+            return {"ok": False, "error": "Station not found"}
 
-    return {"ok": True}
+        db.execute(
+            """
+            UPDATE orderdetails
+            SET reachedstatus = CASE
+                WHEN reachedstatus = 1 THEN 0
+                ELSE 1
+            END
+            WHERE id = ?
+            """,
+            (row["id"],)
+        )
 
-@app.post("/order/{orderid}/station/{stationid}/toggle_hold")
-def toggle_station_hold(orderid: str, stationid: str):
-    db = get_db()
-
-    db.execute(
-        """
-        UPDATE orderdetails
-        SET holdstatus = CASE
-            WHEN holdstatus = 1 THEN 0
-            ELSE 1
-        END
-        WHERE orderid = ? AND stationid = ?
-        """,
-        (orderid, stationid)
-    )
-    db.commit()
+        db.commit()
+    finally:
+        db.close()
 
     return {"ok": True}
+
+
 
 # ---------------- OPTIMIZED DASHBOARD ENDPOINT ----------------
 @app.get("/industrial/monitor")
@@ -597,5 +638,75 @@ def industrial_monitor():
         })
 
     return result
+
+@app.get("/events/poll")
+def poll_events(
+    last_order_id: int = 0,
+    last_log_id: int = 0
+):
+    db = get_db()
+    events = []
+
+    # 1️⃣ New tray assignments
+    new_orders = db.execute(
+        """
+        SELECT id, traycode, orderid
+        FROM Ordertable
+        WHERE id > ?
+        ORDER BY id ASC
+        """,
+        (last_order_id,)
+    ).fetchall()
+
+    for r in new_orders:
+        events.append({
+            "type": "TRAY_ASSIGNED",
+            "message": f"TRAY {r['traycode']} assigned to ORDER {r['orderid']}",
+            "order_id": r["id"]
+        })
+
+    # 2️⃣ Filtered failure notifications (STRICT RULES)
+    new_failures = db.execute(
+        """
+        SELECT id, traycode, response_message
+        FROM station_17_logs
+        WHERE id > ?
+          AND response_message LIKE '%Failure%'
+        ORDER BY id ASC
+        """,
+        (last_log_id,)
+    ).fetchall()
+
+    for r in new_failures:
+        msg = r["response_message"] or ""
+
+        # ❌ RULE 1: Skip TRAY NOT FOUND noise
+        if "TRAY NOT FOUND" in msg.upper():
+            continue
+
+        # ✅ RULE 2: Only allow dynamic Rack Group failures
+        # Expected format: "Tray is not moved from 22C Rack Group"
+        rack_group = None
+        if "TRAY IS NOT MOVED FROM" in msg.upper() and "RACK GROUP" in msg.upper():
+            try:
+                rack_group = msg.split("from", 1)[1].strip()
+            except:
+                rack_group = None
+
+        # If rack group is missing, DO NOT notify
+        if not rack_group:
+            continue
+
+        events.append({
+            "type": "TRAY_SKIPPED",
+            "message": f"TRAY {r['traycode']} skipped at {rack_group}",
+            "log_id": r["id"]
+        })
+
+    return {
+        "events": events,
+        "latest_order_id": new_orders[-1]["id"] if new_orders else last_order_id,
+        "latest_log_id": new_failures[-1]["id"] if new_failures else last_log_id
+    }
 
 
